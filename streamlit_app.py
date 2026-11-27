@@ -36,7 +36,7 @@ ALIASES = {
     "type": ["type", "tipo"], "date": ["completed date", "fecha completada", "fecha de finalizacion", "started date", "fecha inicio", "fecha"],
     "description": ["description", "descripcion", "concepto", "comercio"],
     "amount": ["amount", "importe", "cantidad"], "fee": ["fee", "comision"],
-    "currency": ["currency", "moneda"], "state": ["state", "estado"],
+    "currency": ["currency", "moneda", "divisa"], "state": ["state", "estado"],
     "product": ["product", "producto", "account", "cuenta"],
 }
 MERCHANT_RULES = {
@@ -136,8 +136,23 @@ def save_file(key: str, content: str) -> None:
         raise RuntimeError(f"No se pudo guardar en el repositorio privado ({response.status_code}). Revisa el permiso Contents: read/write.")
 
 
+def repair_mojibake(value) -> str:
+    """Repair common UTF-8-as-Windows-1252 text found in Revolut exports."""
+    if pd.isna(value):
+        return ""
+    text = str(value).strip()
+    if any(marker in text for marker in ("Ã", "Â", "â€")):
+        try:
+            repaired = text.encode("cp1252").decode("utf-8")
+            if repaired:
+                return repaired
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+    return text
+
+
 def normalize(value) -> str:
-    value = "" if pd.isna(value) else str(value)
+    value = repair_mojibake(value)
     value = unicodedata.normalize("NFKD", value.strip().lower())
     return "".join(c for c in value if not unicodedata.combining(c))
 
@@ -182,13 +197,13 @@ def parse_upload(upload) -> pd.DataFrame:
         return pd.to_numeric(raw, errors="coerce")
     data["amount"] = data["amount"].map(number)
     data["fee"] = data["fee"].map(number).fillna(0)
-    data["description"] = data["description"].fillna("").astype(str).str.strip()
-    data["type"] = data["type"].fillna("").astype(str).str.strip()
-    data["currency"] = data["currency"].fillna("EUR").astype(str).str.upper().str.strip()
-    data["state"] = data["state"].fillna("COMPLETED").astype(str).str.upper().str.strip()
-    data["product"] = data["product"].fillna("").astype(str).str.strip()
+    for field in ("description", "type", "currency", "state", "product"):
+        data[field] = data[field].map(repair_mojibake)
+    data["currency"] = data["currency"].replace("", "EUR").str.upper().str.strip()
+    data["state"] = data["state"].replace("", "COMPLETED").str.upper().str.strip()
+    data["state"] = data["state"].replace({"COMPLETADO": "COMPLETED"})
     data = data[data["date"].notna() & data["amount"].notna() & data["currency"].eq("EUR") & data["state"].eq("COMPLETED")].copy()
-    data = data[~data["product"].map(normalize).eq("savings")]
+    data = data[~data["product"].map(normalize).isin(["savings", "ahorros"])]
     data["amount"] = data["amount"] - data["fee"].abs()
     signatures = pd.Series(
         ["|".join([row["date"].isoformat(), normalize(row["type"]), normalize(row["description"]), f"{row['amount']:.2f}"]) for _, row in data.iterrows()],
