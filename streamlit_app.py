@@ -188,7 +188,7 @@ def parse_upload(upload) -> pd.DataFrame:
         if name not in data:
             data[name] = default
     raw_dates = data["date"]
-    iso_dates = raw_dates.astype(str).str.match(r"^\\d{4}-\\d{2}-\\d{2}")
+    iso_dates = raw_dates.astype(str).str.match(r"^\d{4}-\d{2}-\d{2}")
     parsed_dates = pd.Series(pd.NaT, index=raw_dates.index, dtype="datetime64[ns, UTC]")
     parsed_dates.loc[iso_dates] = pd.to_datetime(raw_dates.loc[iso_dates], errors="coerce", dayfirst=False, utc=True, format="mixed")
     parsed_dates.loc[~iso_dates] = pd.to_datetime(raw_dates.loc[~iso_dates], errors="coerce", dayfirst=True, utc=True, format="mixed")
