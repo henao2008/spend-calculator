@@ -187,7 +187,12 @@ def parse_upload(upload) -> pd.DataFrame:
     for name, default in {"type": "Card Payment", "fee": 0, "currency": "EUR", "state": "COMPLETED", "product": ""}.items():
         if name not in data:
             data[name] = default
-    data["date"] = pd.to_datetime(data["date"], errors="coerce", dayfirst=True, utc=True, format="mixed").dt.tz_localize(None)
+    raw_dates = data["date"]
+    iso_dates = raw_dates.astype(str).str.match(r"^\\d{4}-\\d{2}-\\d{2}")
+    parsed_dates = pd.Series(pd.NaT, index=raw_dates.index, dtype="datetime64[ns, UTC]")
+    parsed_dates.loc[iso_dates] = pd.to_datetime(raw_dates.loc[iso_dates], errors="coerce", dayfirst=False, utc=True, format="mixed")
+    parsed_dates.loc[~iso_dates] = pd.to_datetime(raw_dates.loc[~iso_dates], errors="coerce", dayfirst=True, utc=True, format="mixed")
+    data["date"] = parsed_dates.dt.tz_localize(None)
     def number(value):
         raw = "" if pd.isna(value) else str(value).strip().replace(" ", "")
         if "," in raw and "." in raw:
