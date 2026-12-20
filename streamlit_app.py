@@ -15,6 +15,8 @@ import pandas as pd
 import plotly.express as px
 import requests
 import streamlit as st
+from google import genai
+from google.genai import types
 
 
 st.set_page_config(page_title="Control de gastos", page_icon="🟠", layout="wide")
@@ -44,13 +46,14 @@ MERCHANT_RULES = {
     "aldi": "Alimentación", "consum": "Alimentación", "masymas": "Alimentación",
     "supermercado": "Alimentación", "restaurante": "Comer fuera", "restaurant": "Comer fuera",
     "uber eats": "Comer fuera", "just eat": "Comer fuera", "glovo": "Comer fuera",
-    "mcdonald": "Comer fuera", "100 montaditos": "Comer fuera", "renfe": "Transporte",
+    "mcdonald": "Comer fuera", "kfc": "Comer fuera", "pizza doner": "Comer fuera",
+    "100 montaditos": "Comer fuera", "fruteria": "Alimentación", "renfe": "Transporte",
     "uber": "Transporte", "cabify": "Transporte", "metro": "Transporte", "bus": "Transporte",
     "druni": "Salud y cuidado personal", "farmacia": "Salud y cuidado personal",
     "winamax": "Apuestas", "bet365": "Apuestas", "casino": "Apuestas",
     "netflix": "Gestiones", "spotify": "Gestiones", "disney": "Gestiones",
-    "youtube premium": "Gestiones", "autoescuela": "Gestiones", "dgt": "Gestiones",
-    "fourvenues": "Ocio nocturno", "discoteca": "Ocio nocturno", "vessel club": "Ocio nocturno",
+    "youtube premium": "Gestiones", "autoescuela": "Gestiones", "dgt": "Gestiones", "uk visas": "Gestiones",
+    "fourvenues": "Ocio nocturno", "discoteca": "Ocio nocturno", "vessel club": "Ocio nocturno", "falkata": "Ocio nocturno",
     "decathlon": "Compras", "adidas": "Compras", "zara": "Ropa", "pull&bear": "Ropa",
 }
 REPO_DATA_PATHS = {"transactions": "data/transactions.csv", "categories": "data/categories.json", "budgets": "data/monthly_limits.json", "rules": "data/category_rules.json"}
@@ -187,12 +190,7 @@ def parse_upload(upload) -> pd.DataFrame:
     for name, default in {"type": "Card Payment", "fee": 0, "currency": "EUR", "state": "COMPLETED", "product": ""}.items():
         if name not in data:
             data[name] = default
-    raw_dates = data["date"]
-    iso_dates = raw_dates.astype(str).str.match(r"^\d{4}-\d{2}-\d{2}")
-    parsed_dates = pd.Series(pd.NaT, index=raw_dates.index, dtype="datetime64[ns, UTC]")
-    parsed_dates.loc[iso_dates] = pd.to_datetime(raw_dates.loc[iso_dates], errors="coerce", dayfirst=False, utc=True, format="mixed")
-    parsed_dates.loc[~iso_dates] = pd.to_datetime(raw_dates.loc[~iso_dates], errors="coerce", dayfirst=True, utc=True, format="mixed")
-    data["date"] = parsed_dates.dt.tz_localize(None)
+    data["date"] = pd.to_datetime(data["date"], errors="coerce", dayfirst=True, utc=True, format="mixed").dt.tz_localize(None)
     def number(value):
         raw = "" if pd.isna(value) else str(value).strip().replace(" ", "")
         if "," in raw and "." in raw:
@@ -226,8 +224,9 @@ def suggested_category(row: pd.Series, saved_rules: dict[str, str]) -> str:
     key = f"{normalize(row['type'])}|{normalize(row['description'])}"
     if key in saved_rules:
         return saved_rules[key]
-    desc, kind = normalize(row["description"]), normalize(row["type"])
-    if "refund" in kind or "devolucion" in kind or "abono" in kind:
+    desc = re.sub(r"\s+", " ", normalize(row["description"]))
+    kind = normalize(row["type"])
+    if "refund" in kind or "reembolso" in kind or "devolucion" in kind or "abono" in kind:
         return "Devoluciones / abonos"
     if "transfer" in kind and any(term in desc for term in ("pocket", "bolsillo", "savings", "ahorro", "cuenta remunerada")):
         return "Transferencia interna"
@@ -241,22 +240,205 @@ def suggested_category(row: pd.Series, saved_rules: dict[str, str]) -> str:
     return ""
 
 
+def gemini_error_message(exc: Exception) -> str:
+    """Return a short, safe message for common Gemini API failures."""
+    message = str(exc).lower()
+    if "429" in message or "resource_exhausted" in message or "rate limit" in message:
+        return "Se alcanzó el límite temporal de Gemini (HTTP 429). Espera un poco y vuelve a intentarlo; la cuota depende de tu proyecto y del modelo."
+    if "api key" in message or "unauthenticated" in message or "permission_denied" in message:
+        return "Gemini rechazó la clave. Comprueba GEMINI_API_KEY en los secretos de Streamlit."
+    return "Gemini no pudo completar la solicitud. Comprueba la conexión, el modelo y los secretos configurados."
+
+
+def gemini_client(api_key: str) -> genai.Client:
+    """Create the official Google Gen AI client without storing credentials in code."""
+    if not api_key.strip():
+        raise ValueError("Configura GEMINI_API_KEY en los secretos de Streamlit.")
+    return genai.Client(api_key=api_key)
+
+
+def gemini_model() -> str:
+    """Read the selected Gemini model, defaulting to the requested Flash model."""
+    return secret("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+
+
 def gemini_suggestions(pending: pd.DataFrame, categories: list[str], api_key: str) -> dict[str, str]:
-    sample = [{"key": str(index + 1), "type": row.type, "description": row.description} for index, row in enumerate(pending.head(40).itertuples())]
-    prompt = "Clasifica gastos bancarios. Devuelve solo JSON con un array predictions, elementos {key,category}. Usa exactamente una categoría de esta lista: " + json.dumps(categories, ensure_ascii=False) + ". Si falta contexto, usa Desconocido. No inventes categorías. Datos: " + json.dumps(sample, ensure_ascii=False)
-    response = requests.post(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
-        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-        json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json"}}, timeout=40,
+    """Ask Gemini for optional categories for pending transactions, returning only validated choices."""
+    sample = [{"fecha": pd.Timestamp(row.date).strftime("%Y-%m-%d"), "concepto": clean_concept(row.description), "categoria": str(row.category or ""), "importe": round(float(row.amount), 2)} for row in pending.head(40).itertuples()]
+    prompt = "Clasifica cada movimiento por su orden, devolviendo solo JSON con un array predictions de objetos {key,category}; key empieza en 1 y corresponde a la posición del movimiento. Usa exactamente una categoría de esta lista: " + json.dumps(categories, ensure_ascii=False) + ". Si falta contexto, usa Desconocido. No inventes categorías. Movimientos: " + json.dumps(sample, ensure_ascii=False)
+    response = gemini_client(api_key).models.generate_content(
+        model=gemini_model(),
+        contents=prompt,
+        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1),
     )
-    if response.status_code != 200:
-        raise RuntimeError("Gemini no pudo generar sugerencias. Revisa la clave o el límite de uso.")
-    text = response.json()["candidates"][0]["content"]["parts"][0]["text"]
-    parsed = json.loads(text)
+    parsed = json.loads(response.text or "{}")
     predictions = parsed if isinstance(parsed, list) else parsed.get("predictions", [])
     allowed = set(categories)
     ids = pending.head(40)["transaction_id"].tolist()
     return {ids[int(item["key"]) - 1]: item["category"] for item in predictions if item.get("category") in allowed and str(item.get("key", "")).isdigit() and 1 <= int(item["key"]) <= len(ids)}
+
+
+def clean_concept(value: object) -> str:
+    """Remove contact and account identifiers from a transaction concept before sharing it."""
+    text = repair_mojibake(value)
+    text = re.sub(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", "[correo]", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(?:ES\s*)?(?:\d[ -]?){15,34}\b", "[cuenta]", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(?:\+?\d[\s().-]*){9,}\b", "[teléfono]", text)
+    text = re.sub(r"\b(?:\d[ -]?){12,19}\b", "[tarjeta]", text)
+    text = re.sub(r"(?i)\b(bizum|transferencia|transfer)\s+(?:(?:payment|pago)\s+)?(?:a|para|de|to|from)\s*[:\-]?\s*[^|,;]+", r"\1 [persona oculta]", text)
+    return re.sub(r"\s+", " ", text).strip()[:120]
+
+
+def sanitize_transactions(tx: pd.DataFrame) -> pd.DataFrame:
+    """Create the only transaction fields Gemini tools can access: date, clean concept, category, and amount."""
+    required = {"date", "description", "category", "amount"}
+    missing = sorted(required - set(tx.columns))
+    if missing:
+        raise ValueError("No se puede abrir el asistente: faltan columnas del CSV necesarias: " + ", ".join(missing) + ".")
+    safe = pd.DataFrame({
+        "fecha": pd.to_datetime(tx["date"], errors="coerce").dt.strftime("%Y-%m-%d"),
+        "concepto": tx["description"].map(clean_concept),
+        "categoria": tx["category"].fillna("").astype(str).str.strip(),
+        "importe_eur": pd.to_numeric(tx["amount"], errors="coerce"),
+    })
+    return safe.dropna(subset=["fecha", "importe_eur"]).reset_index(drop=True)
+
+
+def make_finance_tools(safe: pd.DataFrame) -> list:
+    """Build local callable tools that answer Gemini from sanitized transactions only."""
+    records = safe.to_dict(orient="records")
+
+    def listar_categorias() -> list[str]:
+        """List the categories present in the user's classified transactions.
+
+        Returns:
+            list[str]: Sorted category names available in the local data.
+        """
+        return sorted({str(row["categoria"]) for row in records if row["categoria"]})
+
+    def total_por_categoria(categoria: str) -> dict[str, object]:
+        """Calculate expense and income totals for one exact category name.
+
+        Args:
+            categoria: Category name to look up, ignoring letter case.
+
+        Returns:
+            dict[str, object]: Category, transaction count, expense total, income total, and net total in euros.
+        """
+        matches = [row for row in records if str(row["categoria"]).casefold() == categoria.strip().casefold()]
+        if not matches:
+            return {"categoria_solicitada": categoria, "encontrada": False, "categorias_disponibles": listar_categorias()}
+        amounts = [float(row["importe_eur"]) for row in matches]
+        return {"categoria": str(matches[0]["categoria"]), "movimientos": len(matches), "gastos_eur": round(sum(-amount for amount in amounts if amount < 0), 2), "ingresos_eur": round(sum(amount for amount in amounts if amount > 0), 2), "neto_eur": round(sum(amounts), 2)}
+
+    def top_gastos(n: int) -> list[dict[str, object]]:
+        """List the largest individual expenses, with a maximum of 20 results.
+
+        Args:
+            n: Number of expenses to return, clamped to the range 1 to 20.
+
+        Returns:
+            list[dict[str, object]]: Date, cleaned concept, category, and positive expense amount.
+        """
+        limit = max(1, min(int(n), 20))
+        return [{"fecha": str(row["fecha"]), "concepto": str(row["concepto"]), "categoria": str(row["categoria"]), "gasto_eur": round(-float(row["importe_eur"]), 2)} for row in sorted((item for item in records if float(item["importe_eur"]) < 0), key=lambda item: float(item["importe_eur"]))[:limit]]
+
+    def buscar_concepto(texto: str) -> list[dict[str, object]]:
+        """Search cleaned transaction concepts and return at most 25 matching movements.
+
+        Args:
+            texto: Merchant or concept text to search, case-insensitively.
+
+        Returns:
+            list[dict[str, object]]: Matching date, clean concept, category, and amount in euros.
+        """
+        query = texto.strip().casefold()
+        if not query:
+            return []
+        found = [row for row in records if query in str(row["concepto"]).casefold()]
+        found.sort(key=lambda row: str(row["fecha"]), reverse=True)
+        return [{"fecha": str(row["fecha"]), "concepto": str(row["concepto"]), "categoria": str(row["categoria"]), "importe_eur": round(float(row["importe_eur"]), 2)} for row in found[:25]]
+
+    def resumen_periodo(fecha_inicio: str, fecha_fin: str) -> dict[str, object]:
+        """Summarize expense and income by category for an inclusive date range.
+
+        Args:
+            fecha_inicio: First date to include, in YYYY-MM-DD format.
+            fecha_fin: Last date to include, in YYYY-MM-DD format.
+
+        Returns:
+            dict[str, object]: Period totals and category expense totals, or a validation message.
+        """
+        try:
+            start = pd.Timestamp(fecha_inicio).normalize()
+            end = pd.Timestamp(fecha_fin).normalize()
+        except (TypeError, ValueError):
+            return {"error": "Las fechas deben tener formato YYYY-MM-DD."}
+        if end < start:
+            return {"error": "La fecha final debe ser igual o posterior a la inicial."}
+        selected = [row for row in records if start <= pd.Timestamp(str(row["fecha"])) <= end]
+        expenses_by_category: dict[str, float] = {}
+        for row in selected:
+            amount = float(row["importe_eur"])
+            if amount < 0:
+                category = str(row["categoria"] or "Sin categoría")
+                expenses_by_category[category] = expenses_by_category.get(category, 0.0) - amount
+        return {"desde": start.strftime("%Y-%m-%d"), "hasta": end.strftime("%Y-%m-%d"), "gastos_eur": round(sum(expenses_by_category.values()), 2), "ingresos_eur": round(sum(float(row["importe_eur"]) for row in selected if float(row["importe_eur"]) > 0), 2), "gastos_por_categoria_eur": {key: round(value, 2) for key, value in sorted(expenses_by_category.items())}, "movimientos_en_periodo": len(selected)}
+
+    return [listar_categorias, total_por_categoria, top_gastos, buscar_concepto, resumen_periodo]
+
+
+def render_finance_assistant(tx: pd.DataFrame) -> None:
+    """Render a consent-based Gemini chat that queries transactions through local callable tools."""
+    with st.expander("Asistente de gastos con Gemini", expanded=False):
+        st.caption("Gemini recibe tu pregunta y solo los resultados mínimos que devuelven las herramientas. No se envía el CSV entero.")
+        api_key = secret("GEMINI_API_KEY")
+        if not api_key:
+            st.info("Para activar el asistente, añade GEMINI_API_KEY a los Secrets de Streamlit.")
+            return
+        try:
+            safe = sanitize_transactions(tx)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        fingerprint = hashlib.sha256(safe.to_json(orient="records", force_ascii=False).encode()).hexdigest()
+        if st.session_state.get("finance_chat_fingerprint") != fingerprint:
+            st.session_state.pop("finance_chat", None)
+            st.session_state["finance_chat_fingerprint"] = fingerprint
+            st.session_state["finance_chat_messages"] = []
+        if not st.session_state.get("finance_chat_consent"):
+            consent = st.checkbox("Acepto enviar a Google mis preguntas y los resultados de herramientas con solo fecha, concepto anonimizado, categoría e importe.", key="finance_chat_consent_checkbox")
+            if not consent:
+                return
+            st.session_state["finance_chat_consent"] = True
+        for message in st.session_state.get("finance_chat_messages", []):
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+        question = st.text_input("Pregunta por tus gastos", key="finance_chat_question", placeholder="¿Cuánto gasté en comer fuera este mes?")
+        if st.button("Preguntar a Gemini", type="primary", disabled=not question.strip(), key="finance_chat_send"):
+            try:
+                if "finance_chat" not in st.session_state:
+                    system_instruction = (f"Eres un analista de finanzas personales en español. Hoy es {date.today().isoformat()}. Responde de forma directa y concisa. "
+                        "Consulta las herramientas cuando necesites cifras; para preguntas de un mes o periodo usa resumen_periodo con fechas ISO. "
+                        "No inventes cifras ni afirmes datos que no aparezcan en los resultados de una herramienta. Si falta información, dilo claramente. "
+                        "Los importes de gasto se expresan positivos por las herramientas; los ingresos también se indican por separado.")
+                    config = types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        tools=make_finance_tools(safe),
+                        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=False),
+                        temperature=0.1,
+                    )
+                    st.session_state["finance_chat"] = gemini_client(api_key).chats.create(model=gemini_model(), config=config)
+                st.session_state["finance_chat_messages"].append({"role": "user", "content": question.strip()})
+                answer = st.session_state["finance_chat"].send_message(question.strip()).text or "No recibí una respuesta de texto."
+                st.session_state["finance_chat_messages"].append({"role": "assistant", "content": answer})
+                st.rerun()
+            except Exception as exc:
+                if st.session_state.get("finance_chat_messages") and st.session_state["finance_chat_messages"][-1].get("role") == "user":
+                    st.session_state["finance_chat_messages"].pop()
+                st.error(gemini_error_message(exc))
+                if isinstance(exc, ValueError) and "GEMINI_API_KEY" in str(exc):
+                    st.caption(str(exc))
 
 
 def serialize_tx(tx: pd.DataFrame) -> str:
@@ -358,7 +540,7 @@ def run_app() -> None:
         st.write("Revisa el concepto y el importe. Las sugerencias automáticas son editables; no se confirman hasta pulsar el botón.")
         api_key = secret("GEMINI_API_KEY")
         if api_key:
-            consent = st.checkbox("Enviar solo tipo y descripción del comercio (sin fecha ni importe) a Gemini para obtener sugerencias. Las sugerencias no se confirman automáticamente.")
+            consent = st.checkbox("Enviar a Gemini la fecha, el concepto anonimizado, la categoría vacía y el importe para sugerir una categoría. Debes revisar y confirmar cada sugerencia.")
             if st.button("Sugerir categorías con IA", disabled=not consent):
                 try:
                     suggestions = gemini_suggestions(pending, categories, api_key)
@@ -367,7 +549,7 @@ def run_app() -> None:
                     st.info(f"La IA propuso categorías para {len(suggestions)} movimientos. Revisa todas las propuestas y pulsa Confirmar para guardarlas.")
                     st.rerun()
                 except Exception as exc:
-                    st.error(str(exc))
+                    st.error(gemini_error_message(exc))
         else:
             st.caption("La clasificación manual funciona sin IA. Si configuras GEMINI_API_KEY, podrás pedir sugerencias opcionales, siempre sujetas a tu confirmación.")
         review = pending[["transaction_id", "date", "description", "type", "amount", "category"]].copy()
@@ -492,6 +674,8 @@ def run_app() -> None:
         right.plotly_chart(bar, use_container_width=True)
         cat_trend = px.bar(monthly, x="month", y="spent", color="category", barmode="stack", title="Gasto mensual por categoría", color_discrete_sequence=px.colors.qualitative.Vivid)
         st.plotly_chart(cat_trend, use_container_width=True)
+
+    render_finance_assistant(tx)
 
     st.subheader("Movimientos clasificados")
     show = tx.sort_values("date", ascending=False).copy()
